@@ -2868,6 +2868,70 @@ t_uki_keys_exposed()
 	is "encrypted disk" "" "$(uki_keys_exposed)"
 	t_sb=1 t_crypt=""
 	says "exposed" "$(uki_keys_exposed)" "The key that signs the UKIs and their addons is on a disk without encryption"
+	local uki_key_pcr7="$workdir/uki-key-pcr7"
+	echo AA > "$uki_key_pcr7"
+	says "bound" "$(uki_keys_exposed)" "is bound to the Secure Boot state (PCR 7), so another system cannot use it"
+	return 0
+}
+
+# `uki_key_bind` binds the key to PCR 7 once, only with Secure Boot,
+# when its certificate is in MOK, and this boot is of a UKI
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_uki_key_bind()
+{
+	load
+	local credstore="$workdir/bind-creds" uki_key_pcr7="$workdir/bind-pcr7" t_mok t_uki t_sb=""
+	mkdir -p "$credstore"
+	echo "old" > "$credstore/secureboot-private-key.pem"
+	is_secure_boot() { [ -n "$t_sb" ]; }
+	mok_state() { echo "$t_mok"; }
+	bootctl() { if [ -n "$t_uki" ]; then echo '[{"isSelected": true, "uki": "/t/u.efi"}]'; else echo '[{"isSelected": true, "linux": "/t/linux"}]'; fi; }
+	private_key() { echo "the-key"; }
+	systemd-creds() { echo "$*" > "$workdir/bind-args"; cat > "${@: -1}"; }
+
+	t_mok=enrolled t_uki=1
+	uki_key_bind > /dev/null 2>&1
+	[ -e "$uki_key_pcr7" ] && fail "bound without Secure Boot"
+	t_sb=1 t_mok=pending t_uki=1
+	uki_key_bind > /dev/null 2>&1
+	[ -e "$uki_key_pcr7" ] && fail "bound before the certificate is in MOK"
+	t_mok=enrolled t_uki=""
+	uki_key_bind > /dev/null 2>&1
+	[ -e "$uki_key_pcr7" ] && fail "bound on a boot of a kernel and an initrd"
+	t_mok=enrolled t_uki=1
+	uki_key_bind > /dev/null 2>&1
+	[ -e "$uki_key_pcr7" ] || fail "not bound on a boot of a UKI"
+	says "PCR 7" "$(cat "$workdir/bind-args")" "--tpm2-pcrs=7"
+	is "key" "the-key" "$(cat "$credstore/secureboot-private-key.pem")"
+	echo "again" > "$credstore/secureboot-private-key.pem"
+	uki_key_bind > /dev/null 2>&1
+	is "once" "again" "$(cat "$credstore/secureboot-private-key.pem")"
+	return 0
+}
+
+# A bound key that does not open anymore (PCR 7 changed) is replaced by
+# a new one, with a warning
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_uki_key_lost()
+{
+	load
+	local credstore="$workdir/lost-creds" uki_key_pcr7="$workdir/lost-pcr7" secureboot_certificate="$workdir/lost-cert.pem" UKI=yes out
+	mkdir -p "$credstore"
+	echo "old" > "$credstore/secureboot-private-key.pem"
+	echo "old cert" > "$secureboot_certificate"
+	echo AA > "$uki_key_pcr7"
+	private_key() { false; }
+	public_part() { echo "new" > "$credstore/$1"; echo "new cert" > "$secureboot_certificate"; }
+	uki_key_bind() { :; }
+	uki_keys_exposed() { :; }
+	is_secure_boot() { true; }
+	systemctl() { echo "$*" >> "$workdir/lost-systemctl"; [ "$2" != "is-enabled" ]; }
+	out="$(uki_keys 2>&1)"
+	says "warning" "$out" "the Secure Boot state (PCR 7) changed since it was bound"
+	is "new key" "new" "$(cat "$credstore/secureboot-private-key.pem")"
+	is "new certificate" "new cert" "$(cat "$secureboot_certificate")"
+	[ -e "$uki_key_pcr7" ] && fail "the new key is still recorded as bound"
+	says "the boot unit" "$(cat "$workdir/lost-systemctl")" "enable sdbootutil-sync-mok.service"
 	return 0
 }
 
@@ -3738,6 +3802,8 @@ done <<-'EOF'
 	t_find_conf_file            find_conf_file finds an entry by its name, with a boot counter too
 	t_update_entries_for_snapshot the entries of a snapshot, or of this system without one
 	t_uki_keys_exposed          uki_keys_exposed warns with Secure Boot and no encryption under /var/lib/systemd
+	t_uki_key_bind              uki_key_bind binds the key to PCR 7 once, on a boot of a UKI with the certificate in MOK
+	t_uki_key_lost              a bound key that does not open anymore is replaced, with a warning
 	t_set_default_unknown       set_default_entry refuses an entry that is not there
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone

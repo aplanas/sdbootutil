@@ -318,7 +318,14 @@ TPM2 part is not bound to the boot, so only the host key protects them,
 and only on an encrypted disk.  With Secure Boot and without disk
 encryption, someone with access to the machine can read the key that
 signs the UKIs and the addons from another system, and sign UKIs and
-addons that shim accepts.  *status* warns about it.
+addons that shim accepts.  So, with Secure Boot, sdbootutil binds the
+key to the Secure Boot state (PCR 7) at the first boot of a UKI once
+its certificate is in MOK (*sdbootutil-sync-mok.service*): then
+another system cannot use it.  Without disk encryption, whoever changes
+the system can still use it, through the UKIs of the machine.  An update of the Secure Boot databases (dbx, db,
+KEK) changes PCR 7 and loses the key: sdbootutil makes a new one, that
+has to be enrolled in MOK.  *status* says whether the key is bound, and
+warns about all this.
 
 == Examples
 
@@ -510,6 +517,7 @@ _/var/lib/pcrlock.d/_:: The TPM2 measurements that *systemd-pcrlock* uses.
 _/var/lib/systemd/pcrlock.json_:: The TPM2 policy.  A copy goes to the ESP.
 _/etc/kernel/secureboot-certificate.pem_:: The certificate that signs the UKIs and the addons.
 _<ESP>/loader/addons/<entry token>-dps.addon.efi_:: The addon shared by all the UKIs, with the crypttab of the initrd, and *root=* when the boot cannot find the root by itself.
+_/var/lib/sdbootutil/uki-key-pcr7_:: PCR 7 of the boot that bound the key of the UKIs.
 _/var/lib/sdbootutil/uki-etc/_:: The empty _/etc/crypttab_ that goes in the initrd of a local UKI.
 _/etc/systemd/tpm2-pcr-initrd-public-key.pem_:: The public key of the PCR 11 policy.
 _/etc/credstore.encrypted/_:: The private keys, encrypted.

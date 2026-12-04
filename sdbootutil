@@ -427,6 +427,11 @@ helpandquit()
 		           Publish a policy made by the systemd-pcrlock service
 		           (called by it, for fwupd)
 
+		sync-mok
+		           Bring the key that signs the UKIs and MOK in line:
+		           bind the key to the Secure Boot state on the first
+		           boot of a UKI (called at boot)
+
 		Secrets:
 		Each one is taken from the --ask-X parameter, the X variable
 		or the %u:sdbootutil-x keyring entry, in that order.
@@ -875,13 +880,56 @@ uki_keys_exposed()
 {
 	is_secure_boot || return 0
 	! on_encrypted_device /var/lib/systemd || return 0
-	echo "The key that signs the UKIs and their addons is on a disk without encryption: with access to the machine, another system can read it, and sign UKIs and addons that shim accepts.  Encrypt the disk of /var/lib/systemd to protect it"
+	if [ -e "$uki_key_pcr7" ]; then
+		echo "The key that signs the UKIs and their addons is bound to the Secure Boot state (PCR 7), so another system cannot use it.  But the disk is not encrypted: whoever changes the system on it can use the key through the UKIs of this machine.  Encrypt the disk of /var/lib/systemd to protect it"
+	else
+		echo "The key that signs the UKIs and their addons is on a disk without encryption: with access to the machine, another system can read it, and sign UKIs and addons that shim accepts.  Encrypt the disk of /var/lib/systemd to protect it"
+	fi
+}
+
+# With Secure Boot, the Secure Boot key is bound to PCR 7 of a boot of a
+# UKI.  Then PCR 7 has the certificate of the key, as shim verified the
+# UKI with it.  Another system never has it, also with the same shim.
+# The file has PCR 7 of the boot that bound the key
+uki_key_pcr7=/var/lib/sdbootutil/uki-key-pcr7
+
+# Bind the Secure Boot key to PCR 7, once.  Only with Secure Boot (else
+# PCR 7 is the same for any system booted on the machine), when its
+# certificate is in MOK, and this boot is of a UKI.  Before that, PCR 7
+# is not the one of the next boots.  sdbootutil-sync-mok.service
+# runs this at every boot until it is done
+uki_key_bind()
+{
+	local -; set +x
+	local key
+	[ -e "$credstore/secureboot-private-key.pem" ] || return 0
+	[ ! -e "$uki_key_pcr7" ] || return 0
+	is_secure_boot || return 0
+	[ "$(mok_state)" = "enrolled" ] || return 0
+	[ -n "$(bootctl list --json=short 2> /dev/null | jq -r 'first(.[] | select(.isSelected)) | .uki // empty')" ] || return 0
+	key="$(private_key secureboot-private-key.pem)" || return 0
+	echo "$key" | systemd-creds encrypt --with-key=tpm2+host --tpm2-pcrs=7 --name=secureboot-private-key.pem \
+		- "$credstore/secureboot-private-key.pem.new" || { rm -f "$credstore/secureboot-private-key.pem.new"; return 0; }
+	mv "$credstore/secureboot-private-key.pem.new" "$credstore/secureboot-private-key.pem"
+	cat /sys/class/tpm/tpm0/pcr-sha256/7 > "$uki_key_pcr7"
+	info "The key that signs the UKIs and their addons is now bound to the Secure Boot state of this boot (PCR 7)"
 }
 
 # Make the keys that are missing, or their public part
 uki_keys()
 {
 	uki_selected || return 0
+
+	# A key bound to PCR 7 opens only in the Secure Boot state that bound
+	# it.  An update of dbx, db or KEK, or another MOK certificate,
+	# changes PCR 7, and the key is lost.  Then a new key is made, and it
+	# has to be enrolled in MOK.  The UKIs signed with the old key still
+	# boot, as its certificate stays in MOK
+	if [ -e "$uki_key_pcr7" ] && [ -e "$credstore/secureboot-private-key.pem" ] && \
+	   ! private_key secureboot-private-key.pem > /dev/null 2>&1; then
+		warn "The key that signs the UKIs and their addons does not open anymore: the Secure Boot state (PCR 7) changed since it was bound.  A new key is made, and it must be enrolled in MOK"
+		rm -f "$credstore/secureboot-private-key.pem" "$secureboot_certificate" "$uki_key_pcr7"
+	fi
 
 	if [ ! -e "$credstore/secureboot-private-key.pem" ] || [ ! -e "$secureboot_certificate" ]; then
 		info "Making the Secure Boot key that signs the UKIs"
@@ -895,6 +943,12 @@ uki_keys()
 			-addext "extendedKeyUsage=codeSigning" \
 			-out "$secureboot_certificate"
 	fi
+
+	uki_key_bind
+	# Until the key is bound, bind it at boot.  The first boot of a UKI is
+	# the first time that it can be done
+	[ -e "$uki_key_pcr7" ] || ! is_secure_boot || systemctl --quiet is-enabled sdbootutil-sync-mok.service 2> /dev/null || \
+		systemctl --quiet enable sdbootutil-sync-mok.service 2> /dev/null || :
 
 	# The UKIs of the distribution are signed by the distribution
 	[ "$UKI" = "local" ] || return 0
@@ -9412,6 +9466,13 @@ status_boot()
 		# key
 		if [ -e "$credstore/secureboot-private-key.pem" ]; then
 			[ -z "$arg_full" ] || status_row "UKI key" "$secureboot_certificate"
+			if ! is_secure_boot; then
+				:
+			elif [ -e "$uki_key_pcr7" ]; then
+				[ -z "$arg_full" ] || status_row "UKI key binding" "bound to the Secure Boot state (PCR 7)"
+			else
+				status_row "UKI key binding" "not bound yet, waits for the first boot of a UKI with the certificate in MOK"
+			fi
 			local exposed
 			exposed="$(uki_keys_exposed)"
 			[ -z "$exposed" ] || status_warning "$exposed"
@@ -9731,6 +9792,7 @@ define_commands() {
 		[unenroll]=""
 		[update-predictions]=""
 		[sync-pcrlock-policy]=""
+		[sync-mok]=""
 		[bootloader]=""
 	)
 }
@@ -10148,6 +10210,8 @@ case "$1" in
 		update_predictions=1 ;;
 	sync-pcrlock-policy)
 		sync_pcrlock_policy ;;
+	sync-mok)
+		uki_key_bind ;;
 	*)
 		helpandquit ;;
 esac
